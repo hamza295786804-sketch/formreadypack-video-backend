@@ -6,6 +6,12 @@ downloadable formats and proxies the chosen file back to the caller — it never
 redirects to the CDN URL, because those URLs can be IP-locked (TikTok's CDN
 refuses datacenter IPs, YouTube's googlevideo URLs are throttled/blocked).
 
+YouTube is special: Render's datacenter IPs are bot-blocked by YouTube, so
+yt-dlp cannot resolve YouTube there at all. For YouTube the backend resolves
+through a public Invidious instance instead (format ids start with "iv-"),
+downloads the separate video + audio streams and muxes them into one MP4
+with ffmpeg. No account, no cookies, no API key.
+
 Endpoints:
   GET /health                    -> {"ok": true}
   GET /resolve?url=<video URL>   -> {title, platform, duration, formats: [...]}
@@ -28,10 +34,13 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 from urllib.parse import urlparse
 
 from flask import Flask, Response, jsonify, request
@@ -183,6 +192,204 @@ def _log(action, platform, video_id=""):
                       "ip": _client_ip()}), flush=True)
 
 
+def _cleanup_tmp(tmp_dir):
+    """Remove a download temp directory and everything in it (best effort)."""
+    if tmp_dir:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# YouTube via Invidious — Render's datacenter IPs are bot-blocked by YouTube
+# ("Sign in to confirm you're not a bot"), so yt-dlp cannot resolve YouTube
+# there at all. A public Invidious instance resolves the video instead and
+# returns googlevideo stream URLs; the backend downloads the (separate)
+# video + audio streams and muxes them into one MP4 with ffmpeg. No account,
+# no cookies, no key. If every instance fails, we fall back to yt-dlp.
+# ---------------------------------------------------------------------------
+INVIDIOUS_INSTANCES = [
+    "https://yt.chocolatemoo53.com",
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://invidious.private.coffee",
+]
+_INVIDIOUS_TIMEOUT = 15
+
+
+def _youtube_id(raw_url):
+    """Extract the 11-char YouTube video id from a watch/shorts/live/embed
+    or youtu.be URL, or None."""
+    m = re.search(r"[?&]v=([A-Za-z0-9_-]{11})", raw_url)
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:youtu\.be/|/(?:shorts|live|embed)/)([A-Za-z0-9_-]{11})", raw_url)
+    return m.group(1) if m else None
+
+
+def _invidious_info(video_id):
+    """Fetch video info from a public Invidious instance. Returns the parsed
+    JSON dict, or None when every instance fails."""
+    for base in INVIDIOUS_INSTANCES:
+        try:
+            req = urllib.request.Request(
+                base + "/api/v1/videos/" + video_id,
+                headers={"User-Agent": "FormReadyPack-video-backend/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=_INVIDIOUS_TIMEOUT) as resp:
+                if resp.status != 200:
+                    continue
+                data = json.load(resp)
+            if data.get("adaptiveFormats"):
+                return data
+        except Exception:
+            continue
+    return None
+
+
+def _invidious_formats(info):
+    """Build our format list from Invidious adaptiveFormats. Each entry pairs
+    one MP4 video stream with the best m4a audio stream (itag 140); the
+    download step muxes them into a single MP4."""
+    audio = None
+    for fmt in info.get("adaptiveFormats") or []:
+        if fmt.get("type", "").startswith("audio") and fmt.get("container") == "m4a":
+            if str(fmt.get("itag")) == "140":
+                audio = fmt
+                break
+    if audio is None:
+        for fmt in info.get("adaptiveFormats") or []:
+            if fmt.get("type", "").startswith("audio") and fmt.get("container") == "m4a":
+                audio = fmt
+                break
+    seen = {}
+    for fmt in info.get("adaptiveFormats") or []:
+        if not fmt.get("type", "").startswith("video"):
+            continue
+        if fmt.get("container") != "mp4":
+            continue
+        height = 0
+        size = fmt.get("size") or ""
+        if "x" in str(size):
+            try:
+                height = int(str(size).split("x")[1])
+            except ValueError:
+                height = 0
+        if not height:
+            m = re.search(r"(\d+)p", fmt.get("qualityLabel") or "")
+            height = int(m.group(1)) if m else 0
+        if height <= 0:
+            continue
+        width = 0
+        if "x" in str(size):
+            try:
+                width = int(str(size).split("x")[0])
+            except ValueError:
+                width = 0
+        fid = "iv-%s+%s" % (fmt.get("itag"), audio.get("itag") if audio else "none")
+        entry = {
+            "format_id": fid,
+            "label": "%dp MP4" % height,
+            "ext": "mp4",
+            "filesize": None,
+            "width": width or None,
+            "height": height,
+        }
+        if height not in seen:
+            seen[height] = entry
+    formats = sorted(seen.values(), key=lambda f: f["height"] or 0)
+    return formats, audio
+
+
+def _fetch_to_file(url, dest, limit):
+    """Download a URL to a file, enforcing a byte limit. Returns bytes written."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    })
+    written = 0
+    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as fh:
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > limit:
+                raise ValueError("file exceeds limit")
+            fh.write(chunk)
+    return written
+
+
+def _download_invidious(raw_url, format_id):
+    """Download a YouTube video via Invidious stream URLs (video + audio
+    muxed into one MP4 with ffmpeg). format_id looks like iv-<video>+<audio>."""
+    video_id = _youtube_id(raw_url)
+    if not video_id:
+        return jsonify({"ok": False, "error": "could not read YouTube video id"}), 400
+    parts = format_id[3:].split("+")
+    video_itag = parts[0]
+    audio_itag = parts[1] if len(parts) > 1 else "none"
+    info = _invidious_info(video_id)
+    if not info:
+        return jsonify({"ok": False, "error": "YouTube lookup failed (all mirrors down)"}), 502
+    video_url = None
+    audio_url = None
+    for fmt in info.get("adaptiveFormats") or []:
+        if str(fmt.get("itag")) == video_itag and fmt.get("type", "").startswith("video"):
+            video_url = fmt.get("url")
+        if audio_itag != "none" and str(fmt.get("itag")) == audio_itag and fmt.get("type", "").startswith("audio"):
+            audio_url = fmt.get("url")
+    if not video_url:
+        return jsonify({"ok": False, "error": "that quality is no longer available"}), 422
+    title = _safe_filename(info.get("title") or "video")
+    tmp_dir = tempfile.mkdtemp(prefix="frp-")
+    video_path = os.path.join(tmp_dir, "video.mp4")
+    audio_path = os.path.join(tmp_dir, "audio.m4a")
+    out_path = os.path.join(tmp_dir, "video-out.mp4")
+    try:
+        _fetch_to_file(video_url, video_path, MAX_BYTES)
+        if audio_url:
+            _fetch_to_file(audio_url, audio_path, MAX_BYTES)
+        if audio_url and os.path.getsize(audio_path) > 0:
+            cmd = ["ffmpeg", "-y", "-i", video_path, "-i", audio_path,
+                   "-c", "copy", "-movflags", "+faststart", out_path]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=300)
+            if proc.returncode != 0 or not os.path.exists(out_path):
+                _cleanup_tmp(tmp_dir)
+                return jsonify({"ok": False, "error": "could not combine video and audio"}), 422
+            final_path = out_path
+        else:
+            final_path = video_path
+        file_size = os.path.getsize(final_path)
+        if file_size <= 0 or file_size > MAX_BYTES:
+            _cleanup_tmp(tmp_dir)
+            return jsonify({"ok": False, "error": "file exceeds 512 MB limit"}), 413
+
+        def generate():
+            try:
+                with open(final_path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(256 * 1024)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                _cleanup_tmp(tmp_dir)
+
+        filename = "%s.mp4" % title
+        headers = {
+            "Content-Disposition": 'attachment; filename="%s"' % filename,
+            "Content-Type": "video/mp4",
+            "Content-Length": str(file_size),
+        }
+        return Response(generate(), headers=headers, direct_passthrough=True)
+    except ValueError:
+        _cleanup_tmp(tmp_dir)
+        return jsonify({"ok": False, "error": "file exceeds 512 MB limit"}), 413
+    except Exception as exc:
+        _cleanup_tmp(tmp_dir)
+        return jsonify({"ok": False, "error": "YouTube download failed: %s" % str(exc)[:200]}), 502
+
+
 @app.errorhandler(404)
 def _not_found(_e):
     return jsonify({"ok": False, "error": "not found"}), 404
@@ -207,6 +414,26 @@ def resolve():
         platform, parsed = _validate_url(raw_url)
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+
+    # YouTube: Render's datacenter IPs are bot-blocked, so yt-dlp cannot
+    # resolve YouTube there. Try the Invidious mirrors first (fast, ~1-2s);
+    # fall through to yt-dlp only if every mirror fails.
+    if platform == "youtube":
+        video_id = _youtube_id(raw_url)
+        if video_id:
+            info = _invidious_info(video_id)
+            if info:
+                formats, _audio = _invidious_formats(info)
+                if formats:
+                    _log("resolve", platform, video_id)
+                    return jsonify({
+                        "ok": True,
+                        "title": info.get("title"),
+                        "platform": platform,
+                        "duration": info.get("lengthSeconds"),
+                        "uploader": info.get("author") or "",
+                        "formats": formats,
+                    })
 
     try:
         with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
@@ -272,6 +499,12 @@ def download():
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
 
+    # YouTube via Invidious (format ids start with "iv-"): the video and
+    # audio streams come from Invidious mirror URLs and are muxed into one
+    # MP4 with ffmpeg — no yt-dlp metadata step needed.
+    if format_id.startswith("iv-"):
+        return _download_invidious(raw_url, format_id)
+
     # Resolve metadata first (title + size check) without downloading.
     try:
         with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
@@ -297,37 +530,58 @@ def download():
             break
     content_type = {"mp4": "video/mp4", "webm": "video/webm"}.get(ext, "video/mp4")
 
-    # Stream yt-dlp's output to the client (proxied bytes, never a redirect).
+    # Download to a temp file first, then stream the file to the client
+    # (proxied bytes, never a redirect). A temp file is required because
+    # HLS sources (Pinterest, X) arrive as MPEG-TS segments: yt-dlp only
+    # fixes them into a proper MP4 container when it writes to a file
+    # (FixupM3u8); streaming its stdout gives a raw .ts stream instead,
+    # even with --remux-video. Direct MP4s are unaffected (re-muxed
+    # harmlessly, no re-encode). The file is deleted after streaming.
+    # NOTE: the output path must NOT exist yet — yt-dlp skips a download
+    # when the target file already exists ("has already been downloaded"),
+    # which is why mkstemp (which creates an empty file) broke this.
     # Use the venv's python -m yt_dlp so the deployed image needs no binary.
+    tmp_dir = tempfile.mkdtemp(prefix="frp-")
+    tmp_path = os.path.join(tmp_dir, "video.mp4")
     cmd = [
         sys.executable, "-m", "yt_dlp",
         "--no-playlist", "--quiet", "--no-warnings",
+        "--remux-video", "mp4",
         "--extractor-args", "youtube:player_client=android,web,ios,tv_embedded,mweb",
-        "-f", format_id, "-o", "-", raw_url,
+        "-f", format_id, "-o", tmp_path, raw_url,
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=600)
+    except subprocess.TimeoutExpired:
+        _cleanup_tmp(tmp_dir)
+        return jsonify({"ok": False, "error": "download timed out (video too large or source too slow)"}), 504
+    if proc.returncode != 0 or not os.path.exists(tmp_path):
+        _cleanup_tmp(tmp_dir)
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        msg = err[-1][:200] if err else "download failed"
+        return jsonify({"ok": False, "error": "could not download video: %s" % msg}), 422
+    file_size = os.path.getsize(tmp_path)
+    if file_size <= 0 or file_size > MAX_BYTES:
+        _cleanup_tmp(tmp_dir)
+        return jsonify({"ok": False, "error": "file exceeds 512 MB limit"}), 413
 
     def generate():
-        sent = 0
         try:
-            while True:
-                chunk = proc.stdout.read(64 * 1024)
-                if not chunk:
-                    break
-                sent += len(chunk)
-                if sent > MAX_BYTES:
-                    proc.kill()
-                    raise ValueError("file exceeds 512 MB limit")
-                yield chunk
+            with open(tmp_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(256 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
         finally:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
+            _cleanup_tmp(tmp_dir)
 
     filename = "%s.%s" % (title, ext)
     headers = {
         "Content-Disposition": 'attachment; filename="%s"' % filename,
         "Content-Type": content_type,
+        "Content-Length": str(file_size),
     }
     return Response(generate(), headers=headers, direct_passthrough=True)
 
