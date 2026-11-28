@@ -146,14 +146,31 @@ def _ydl_opts(extra=None):
         "noplaylist": True,
         "skip_download": True,
         # YouTube: the default web client is bot-blocked
-        # ("Sign in to confirm you're not a bot"). The android client works;
-        # web is kept as a fallback if android yields no formats.
-        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+        # ("Sign in to confirm you're not a bot"). The android client works
+        # from most networks; other clients are tried in order when one
+        # fails (Render's Singapore IP is flagged harder than most).
+        # NOTE: keep this list in sync with the /download subprocess args.
+        "extractor_args": {"youtube": {"player_client": ["android", "web", "ios", "tv_embedded", "mweb"]}},
         "socket_timeout": 60,
     }
     if extra:
         opts.update(extra)
     return opts
+
+
+def _extract_info(ydl, url):
+    """extract_info with one retry (YouTube's datacenter-IP blocking is
+    often transient / per-request, so a second attempt with a fresh set of
+    player-client tries can succeed where the first failed)."""
+    last_exc = None
+    for attempt in range(2):
+        try:
+            return ydl.extract_info(url, download=False)
+        except Exception as exc:  # DownloadError and friends
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(3)
+    raise last_exc
 
 
 def _log(action, platform, video_id=""):
@@ -189,7 +206,7 @@ def resolve():
 
     try:
         with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
-            info = ydl.extract_info(raw_url, download=False)
+            info = _extract_info(ydl, raw_url)
     except yt_dlp.utils.DownloadError as exc:
         msg = str(exc).splitlines()[0][:300]
         return jsonify({"ok": False, "error": "could not resolve video: %s" % msg}), 422
@@ -254,7 +271,7 @@ def download():
     # Resolve metadata first (title + size check) without downloading.
     try:
         with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
-            info = ydl.extract_info(raw_url, download=False)
+            info = _extract_info(ydl, raw_url)
     except yt_dlp.utils.DownloadError as exc:
         return jsonify({"ok": False, "error": "could not resolve video: %s" % str(exc).splitlines()[0][:300]}), 422
     except Exception as exc:
@@ -281,7 +298,7 @@ def download():
     cmd = [
         sys.executable, "-m", "yt_dlp",
         "--no-playlist", "--quiet", "--no-warnings",
-        "--extractor-args", "youtube:player_client=android,web",
+        "--extractor-args", "youtube:player_client=android,web,ios,tv_embedded,mweb",
         "-f", format_id, "-o", "-", raw_url,
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
