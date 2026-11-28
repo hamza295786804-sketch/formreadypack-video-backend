@@ -10,7 +10,11 @@ YouTube is special: Render's datacenter IPs are bot-blocked by YouTube, so
 yt-dlp cannot resolve YouTube there at all. For YouTube the backend resolves
 through a public Invidious instance instead (format ids start with "iv-"),
 downloads the separate video + audio streams and muxes them into one MP4
-with ffmpeg. No account, no cookies, no API key.
+with ffmpeg. If the YOUTUBE_COOKIES env var is set (Netscape-format
+cookies.txt content from the tool's own YouTube account), yt-dlp uses it
+for YouTube and the Invidious route is skipped — this is how other
+downloader sites do it: the service runs its own account session, the
+visitor never provides one. No API key.
 
 Endpoints:
   GET /health                    -> {"ok": true}
@@ -25,6 +29,10 @@ Env vars:
   PORT       listen port (default 5000)
   MAX_BYTES  max file size in bytes (default 512 MiB)
   HOST       listen host (default 0.0.0.0)
+  YOUTUBE_COOKIES  Netscape-format cookies.txt content (the tool's own
+                   YouTube account). Written once to a 0600 temp file and
+                   passed to yt-dlp for YouTube only; cookies are
+                   domain-scoped, so they never go to other sites.
 
 Free-tier deploy targets (see README.md): Hugging Face Spaces (Docker SDK)
 or Render free web service. No paid services, no API keys.
@@ -53,10 +61,6 @@ PORT = int(os.environ.get("PORT", "5000"))
 HOST = os.environ.get("HOST", "0.0.0.0")
 MAX_BYTES = int(os.environ.get("MAX_BYTES", str(512 * 1024 * 1024)))
 
-# ---------------------------------------------------------------------------
-# Allowlist — the single place that decides which hosts may be fetched.
-# (host suffix, platform name)
-# ---------------------------------------------------------------------------
 ALLOWED_HOSTS = [
     ("youtube.com", "youtube"),
     ("youtu.be", "youtube"),
@@ -73,15 +77,14 @@ ALLOWED_HOSTS = [
     ("archive.org", "archive"),
     ("commons.wikimedia.org", "wikimedia"),
     ("upload.wikimedia.org", "wikimedia"),
-    # Known PeerTube instances (the Worker already supports these).
     ("framatube.org", "peertube"),
     ("peertube.tv", "peertube"),
     ("peertube2.cpy.re", "peertube"),
 ]
 
-RATE_LIMIT = 20            # requests
-RATE_WINDOW = 60           # seconds
-_hits = {}                 # ip -> [timestamps]
+RATE_LIMIT = 20
+RATE_WINDOW = 60
+_hits = {}
 
 
 def _client_ip():
@@ -120,16 +123,6 @@ def _validate_url(raw_url):
     platform = _platform_for(host)
     if not platform:
         raise ValueError("unsupported video platform: %s" % host)
-    # SSRF guard: the host must not resolve to a private/loopback/link-local
-    # address (blocks 169.254.169.254 cloud metadata, 10/172.16/192.168
-    # internals, localhost, ...). The allowlist above is the primary defence
-    # (only known video platforms can be fetched at all); this check stops a
-    # poisoned DNS answer for an allowlisted name pointing at an internal IP.
-    # NOTE: we deliberately do NOT require ip.is_global: this VM's egress
-    # proxy resolves every host to 198.18.72.x (RFC 2544 benchmarking range),
-    # which is_global=False but is harmless here. 198.18/15 is not in the
-    # blocklist below, but it can only ever be reached for an allowlisted
-    # video host, never for an arbitrary internal target.
     try:
         infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
     except socket.gaierror:
@@ -138,8 +131,6 @@ def _validate_url(raw_url):
         ip = ipaddress.ip_address(info[4][0])
         if ip.is_private or ip.is_loopback or ip.is_link_local or \
                 ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-            # ip.is_private covers RFC 1918 + CGNAT + benchmarking ranges in
-            # some Python versions, so exempt the sandbox proxy range only.
             if ip in ipaddress.ip_network("198.18.0.0/15"):
                 continue
             raise ValueError("host resolves to a non-public IP")
@@ -152,20 +143,47 @@ def _safe_filename(title):
     return name[:120]
 
 
+_COOKIES_PATH = None
+_COOKIES_CHECKED = False
+
+
+def _cookies_path():
+    """Path to the YouTube cookies file, or None.
+
+    The tool's own YouTube account session, supplied as Netscape-format
+    cookies.txt content in the YOUTUBE_COOKIES env var. Written once to a
+    0600 temp file. This is the standard way downloader services work: the
+    service runs its own account, the visitor never provides one."""
+    global _COOKIES_PATH, _COOKIES_CHECKED
+    if _COOKIES_CHECKED:
+        return _COOKIES_PATH
+    _COOKIES_CHECKED = True
+    content = (os.environ.get("YOUTUBE_COOKIES") or "").strip()
+    if not content:
+        return None
+    path = "/tmp/youtube_cookies.txt"
+    try:
+        with open(path, "w") as fh:
+            fh.write(content if content.endswith("\n") else content + "\n")
+        os.chmod(path, 0o600)
+        _COOKIES_PATH = path
+    except Exception:
+        _COOKIES_PATH = None
+    return _COOKIES_PATH
+
+
 def _ydl_opts(extra=None):
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        # YouTube: the default web client is bot-blocked
-        # ("Sign in to confirm you're not a bot"). The android client works
-        # from most networks; other clients are tried in order when one
-        # fails (Render's Singapore IP is flagged harder than most).
-        # NOTE: keep this list in sync with the /download subprocess args.
         "extractor_args": {"youtube": {"player_client": ["android", "web", "ios", "tv_embedded", "mweb"]}},
         "socket_timeout": 60,
     }
+    cookies = _cookies_path()
+    if cookies:
+        opts["cookiefile"] = cookies
     if extra:
         opts.update(extra)
     return opts
@@ -179,7 +197,7 @@ def _extract_info(ydl, url):
     for attempt in range(2):
         try:
             return ydl.extract_info(url, download=False)
-        except Exception as exc:  # DownloadError and friends
+        except Exception as exc:
             last_exc = exc
             if attempt == 0:
                 time.sleep(3)
@@ -187,7 +205,6 @@ def _extract_info(ydl, url):
 
 
 def _log(action, platform, video_id=""):
-    # Never log full URLs (they can contain tokens); host/platform + id only.
     print(json.dumps({"action": action, "platform": platform, "id": video_id,
                       "ip": _client_ip()}), flush=True)
 
@@ -198,14 +215,6 @@ def _cleanup_tmp(tmp_dir):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-# ---------------------------------------------------------------------------
-# YouTube via Invidious — Render's datacenter IPs are bot-blocked by YouTube
-# ("Sign in to confirm you're not a bot"), so yt-dlp cannot resolve YouTube
-# there at all. A public Invidious instance resolves the video instead and
-# returns googlevideo stream URLs; the backend downloads the (separate)
-# video + audio streams and muxes them into one MP4 with ffmpeg. No account,
-# no cookies, no key. If every instance fails, we fall back to yt-dlp.
-# ---------------------------------------------------------------------------
 INVIDIOUS_INSTANCES = [
     "https://yt.chocolatemoo53.com",
     "https://inv.nadeko.net",
@@ -416,9 +425,12 @@ def resolve():
         return jsonify({"ok": False, "error": str(exc)}), 400
 
     # YouTube: Render's datacenter IPs are bot-blocked, so yt-dlp cannot
-    # resolve YouTube there. Try the Invidious mirrors first (fast, ~1-2s);
-    # fall through to yt-dlp only if every mirror fails.
-    if platform == "youtube":
+    # resolve YouTube there — UNLESS the tool's own account cookies are set
+    # (YOUTUBE_COOKIES), in which case yt-dlp goes first (it gives full
+    # formats, not just the low-res ones Invidious returns). Otherwise try
+    # the Invidious mirrors first (fast, ~1-2s) and fall through to yt-dlp
+    # only if every mirror fails.
+    if platform == "youtube" and not _cookies_path():
         video_id = _youtube_id(raw_url)
         if video_id:
             info = _invidious_info(video_id)
@@ -441,7 +453,7 @@ def resolve():
     except yt_dlp.utils.DownloadError as exc:
         msg = str(exc).splitlines()[0][:300]
         return jsonify({"ok": False, "error": "could not resolve video: %s" % msg}), 422
-    except Exception as exc:  # never leak a stack trace
+    except Exception as exc:
         return jsonify({"ok": False, "error": "could not resolve video: %s" % str(exc)[:200]}), 422
 
     if not info:
@@ -453,7 +465,7 @@ def resolve():
     seen_heights = {}
     for fmt in info.get("formats") or []:
         if fmt.get("vcodec") in (None, "none"):
-            continue  # audio-only
+            continue
         size = fmt.get("filesize") or fmt.get("filesize_approx")
         if size and size > MAX_BYTES:
             continue
@@ -468,7 +480,6 @@ def resolve():
             "width": fmt.get("width"),
             "height": height or None,
         }
-        # Keep one entry per height: prefer the one with a known size, then mp4.
         prev = seen_heights.get(height)
         if prev is None or (not prev["filesize"] and entry["filesize"]) or (
             prev["ext"] != "mp4" and entry["ext"] == "mp4"
@@ -492,7 +503,7 @@ def download():
         return jsonify({"ok": False, "error": "rate limit exceeded (20/min)"}), 429
     raw_url = request.args.get("url", "")
     format_id = request.args.get("format_id", "") or "best[ext=mp4]/best"
-    if not re.fullmatch(r"[A-Za-z0-9_\-\[\]/=+]+", format_id):
+    if not re.fullmatch(r"[A-Za-z0-9_\-\[\]/=+]", format_id):
         return jsonify({"ok": False, "error": "invalid format_id"}), 400
     try:
         platform, parsed = _validate_url(raw_url)
@@ -519,7 +530,6 @@ def download():
     _log("download", platform, info.get("id", ""))
 
     title = _safe_filename(info.get("title") or "video")
-    # Pick the requested format's extension for the filename/content type.
     ext = "mp4"
     for fmt in info.get("formats") or []:
         if str(fmt.get("format_id")) == format_id:
@@ -530,17 +540,6 @@ def download():
             break
     content_type = {"mp4": "video/mp4", "webm": "video/webm"}.get(ext, "video/mp4")
 
-    # Download to a temp file first, then stream the file to the client
-    # (proxied bytes, never a redirect). A temp file is required because
-    # HLS sources (Pinterest, X) arrive as MPEG-TS segments: yt-dlp only
-    # fixes them into a proper MP4 container when it writes to a file
-    # (FixupM3u8); streaming its stdout gives a raw .ts stream instead,
-    # even with --remux-video. Direct MP4s are unaffected (re-muxed
-    # harmlessly, no re-encode). The file is deleted after streaming.
-    # NOTE: the output path must NOT exist yet — yt-dlp skips a download
-    # when the target file already exists ("has already been downloaded"),
-    # which is why mkstemp (which creates an empty file) broke this.
-    # Use the venv's python -m yt_dlp so the deployed image needs no binary.
     tmp_dir = tempfile.mkdtemp(prefix="frp-")
     tmp_path = os.path.join(tmp_dir, "video.mp4")
     cmd = [
@@ -550,6 +549,9 @@ def download():
         "--extractor-args", "youtube:player_client=android,web,ios,tv_embedded,mweb",
         "-f", format_id, "-o", tmp_path, raw_url,
     ]
+    cookies = _cookies_path()
+    if cookies:
+        cmd[1:1] = ["--cookies", cookies]
     try:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=600)
@@ -566,13 +568,44 @@ def download():
         _cleanup_tmp(tmp_dir)
         return jsonify({"ok": False, "error": "file exceeds 512 MB limit"}), 413
 
+    # Range support: the cutter editor (and <video> elements) fetch the
+    # file with Range requests — first bytes=0-0 to learn the size, then
+    # the slices it needs. Without a 206 + Content-Range answer the editor
+    # reports the video as unavailable. Serve the requested slice.
+    range_header = (request.headers.get("Range") or "").strip()
+    start, end, status = 0, file_size - 1, 200
+    if range_header:
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header)
+        if not m:
+            _cleanup_tmp(tmp_dir)
+            return Response("invalid range", status=416,
+                            headers={"Content-Range": "bytes */%d" % file_size})
+        s, e = m.group(1), m.group(2)
+        if s and e:
+            start, end = int(s), int(e)
+        elif s:
+            start, end = int(s), file_size - 1
+        elif e:
+            start, end = max(0, file_size - int(e)), file_size - 1
+        else:
+            start, end = 0, file_size - 1
+        if start >= file_size or end >= file_size or start > end:
+            _cleanup_tmp(tmp_dir)
+            return Response("range not satisfiable", status=416,
+                            headers={"Content-Range": "bytes */%d" % file_size})
+        status = 206
+    length = end - start + 1
+
     def generate():
         try:
             with open(tmp_path, "rb") as fh:
-                while True:
-                    chunk = fh.read(256 * 1024)
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(256 * 1024, remaining))
                     if not chunk:
                         break
+                    remaining -= len(chunk)
                     yield chunk
         finally:
             _cleanup_tmp(tmp_dir)
@@ -581,9 +614,13 @@ def download():
     headers = {
         "Content-Disposition": 'attachment; filename="%s"' % filename,
         "Content-Type": content_type,
-        "Content-Length": str(file_size),
+        "Content-Length": str(length),
+        "Accept-Ranges": "bytes",
     }
-    return Response(generate(), headers=headers, direct_passthrough=True)
+    if status == 206:
+        headers["Content-Range"] = "bytes %d-%d/%d" % (start, end, file_size)
+    return Response(generate(), status=status, headers=headers,
+                    direct_passthrough=True)
 
 
 if __name__ == "__main__":
