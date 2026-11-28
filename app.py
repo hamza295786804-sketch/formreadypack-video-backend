@@ -217,6 +217,7 @@ def _cleanup_tmp(tmp_dir):
 
 INVIDIOUS_INSTANCES = [
     "https://yt.chocolatemoo53.com",
+  "https://invidious.slipfox.xyz",
     "https://inv.nadeko.net",
     "https://invidious.nerdvpn.de",
     "https://invidious.private.coffee",
