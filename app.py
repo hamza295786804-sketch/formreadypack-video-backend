@@ -503,11 +503,11 @@ def download():
         return jsonify({"ok": False, "error": "rate limit exceeded (20/min)"}), 429
     raw_url = request.args.get("url", "")
     format_id = request.args.get("format_id", "") or "best[ext=mp4]/best"
-    if not re.fullmatch(r"[A-Za-z0-9_\-\[\]/=+]", format_id):
+    if not re.fullmatch(r"[A-Za-z0-9_\-\[\]/=+]+", format_id):
         return jsonify({"ok": False, "error": "invalid format_id"}), 400
     try:
         platform, parsed = _validate_url(raw_url)
-    except ValueError as exc:
+    except Valu+eError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
 
     # YouTube via Invidious (format ids start with "iv-"): the video and
