@@ -450,14 +450,13 @@ def resolve():
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
 
-    # YouTube: datacenter IPs are bot-blocked, so yt-dlp cannot resolve
-    # YouTube there — UNLESS the tool's own account cookies are set
-    # (YOUTUBE_COOKIES) or a PO-token provider is configured
-    # (POT_PROVIDER_URL), in which case yt-dlp goes first (it gives full
-    # formats, not just the low-res ones Invidious returns). Otherwise try
-    # the Invidious mirrors first (fast, ~1-2s) and fall through to yt-dlp
-    # only if every mirror fails.
-    if platform == "youtube" and not _cookies_path() and not POT_PROVIDER_URL:
+    # YouTube: yt-dlp is bot-blocked on datacenter IPs (Railway/Render),
+    # so try the Invidious mirrors FIRST — they return the full adaptive
+    # format list including 720p/1080p (video-only) paired with m4a audio,
+    # and their googlevideo URLs download fine from any IP. Only fall
+    # through to yt-dlp if every Invidious mirror fails. (Cookies, when
+    # set, still use yt-dlp first — the tool's own account session.)
+    if platform == "youtube" and not _cookies_path():
         video_id = _youtube_id(raw_url)
         if video_id:
             info = _invidious_info(video_id)
