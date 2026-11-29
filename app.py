@@ -466,13 +466,19 @@ def resolve():
     seen_heights = {}
     for fmt in info.get("formats") or []:
         if fmt.get("vcodec") in (None, "none"):
-            continue
+            continue  # audio-only
         size = fmt.get("filesize") or fmt.get("filesize_approx")
         if size and size > MAX_BYTES:
             continue
         height = fmt.get("height") or 0
         ext = fmt.get("ext") or "mp4"
         label = ("%dp %s" % (height, ext.upper())) if height else ext.upper()
+        vcodec = (fmt.get("vcodec") or "").lower()
+        # Browser-playable check: the in-browser cutter (<video> element) can
+        # only decode H.264 (avc1). HEVC/H.265 (TikTok's bytevc1) loads metadata
+        # but reports no dimensions, so the editor rejects it as "unavailable".
+        # Prefer H.264 per height so the cutter's default quality always plays.
+        browser_ok = vcodec.startswith("avc") or vcodec == "h264"
         entry = {
             "format_id": fmt.get("format_id"),
             "label": label,
@@ -480,13 +486,24 @@ def resolve():
             "filesize": size,
             "width": fmt.get("width"),
             "height": height or None,
+            "vcodec": fmt.get("vcodec"),
+            "browser_ok": browser_ok,
         }
+        # Keep one entry per height: prefer a browser-playable (H.264) codec,
+        # then a known size, then mp4.
         prev = seen_heights.get(height)
-        if prev is None or (not prev["filesize"] and entry["filesize"]) or (
-            prev["ext"] != "mp4" and entry["ext"] == "mp4"
+        if prev is None or (browser_ok and not prev.get("browser_ok")) or (
+            prev.get("browser_ok") == browser_ok
+            and ((not prev["filesize"] and entry["filesize"])
+                 or (prev["ext"] != "mp4" and entry["ext"] == "mp4"))
         ):
             seen_heights[height] = entry
-    formats = sorted(seen_heights.values(), key=lambda f: f["height"] or 0)
+    # Browser-playable (H.264) first, then HEVC, each by height ascending, so
+    # the cutter editor's default quality is one the browser can actually play.
+    formats = sorted(
+        seen_heights.values(),
+        key=lambda f: (not f.get("browser_ok", True), f["height"] or 0),
+    )
 
     return jsonify({
         "ok": True,
