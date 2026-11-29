@@ -74,10 +74,14 @@ ALLOWED_HOSTS = [
     ("pin.it", "pinterest"),
     ("x.com", "twitter"),
     ("twitter.com", "twitter"),
+  ("dailymotion.com", "dailymotion"),
+  ("dai.ly", "dailymotion"),
+  ("rumble.com", "rumble"),
     ("archive.org", "archive"),
     ("commons.wikimedia.org", "wikimedia"),
     ("upload.wikimedia.org", "wikimedia"),
     ("framatube.org", "peertube"),
+  
     ("peertube.tv", "peertube"),
     ("peertube2.cpy.re", "peertube"),
 ]
