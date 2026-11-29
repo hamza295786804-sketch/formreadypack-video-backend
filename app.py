@@ -66,6 +66,11 @@ MAX_BYTES = int(os.environ.get("MAX_BYTES", str(512 * 1024 * 1024)))
 # "Sign in to confirm you're not a bot" wall from flagged datacenter IPs.
 # Set on Railway to the provider service URL; empty = no PO token provider.
 POT_PROVIDER_URL = (os.environ.get("POT_PROVIDER_URL") or "").strip()
+# Cloudflare WARP egress (free): when the entrypoint starts wireproxy it
+# sets WARP_PROXY=socks5://127.0.0.1:25344. Routing yt-dlp through WARP
+# changes the egress IP to Cloudflare's range, which YouTube flags far
+# less than Railway/Render datacenter IPs. If unset, yt-dlp runs direct.
+WARP_PROXY = (os.environ.get("WARP_PROXY") or "").strip()
 
 ALLOWED_HOSTS = [
     ("youtube.com", "youtube"),
@@ -188,9 +193,15 @@ def _ydl_opts(extra=None, player_client=None):
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        "extractor_args": {"youtube": {"player_client": player_client or ["android", "web", "ios", "tv_embedded", "mweb"]}},
+        "extractor_args": {"youtube": {"player_client": player_client or ["android", "web", "ios", "tv_embedded", "mweb"], "fetch_pot": ["always"]}},
         "socket_timeout": 60,
     }
+    # WARP egress: route yt-dlp through the Cloudflare WARP SOCKS proxy
+    # when it is up (entrypoint sets WARP_PROXY). Without it, YouTube
+    # bot-blocks the host's datacenter IP.
+    if WARP_PROXY:
+        opts["proxy"] = WARP_PROXY
+        opts["force_ipv4"] = True
     # PO Token provider: when POT_PROVIDER_URL is set, yt-dlp fetches a
     # Proof-of-Origin token from it so YouTube's bot wall is bypassed.
     if POT_PROVIDER_URL:
@@ -463,15 +474,16 @@ def resolve():
                         "formats": formats,
                     })
 
-    # YouTube: try the iOS player client first — it returns the full DASH
-    # format list (720p/1080p/4K) and is less bot-walled than the web
-    # client. If it is blocked, fall back to the Android client (360p
-    # muxed, known working) instead of failing outright.
+    # YouTube: try yt-dlp's default clients + mweb first (the PO-token
+    # guide's recommended combination; mweb is the client the token is
+    # minted for). Through WARP egress this returns the full DASH list
+    # (720p/1080p/4K). If it is blocked, fall back to the Android client
+    # (360p muxed) instead of failing outright.
     # NOTE: the TV client was tried and made YouTube fail entirely
     # (bot-wall on all clients), so it is NOT in the chain.
     info = None
     last_err = None
-    for clients in (["ios"], ["android"]):
+    for clients in (["default", "mweb"], ["android"]):
         try:
             with yt_dlp.YoutubeDL(_ydl_opts(player_client=clients)) as ydl:
                 info = _extract_info(ydl, raw_url)
@@ -607,9 +619,14 @@ def download():
         sys.executable, "-m", "yt_dlp",
         "--no-playlist", "--quiet", "--no-warnings",
         "--remux-video", "mp4",
-        "--extractor-args", "youtube:player_client=ios,android,web,tv_embedded,mweb",
+        "--extractor-args", "youtube:player_client=default,mweb;fetch_pot=always",
         "-f", format_id, "-o", tmp_path, raw_url,
     ]
+    # WARP egress (same as _ydl_opts): route the download through the
+    # Cloudflare WARP SOCKS proxy when it is up.
+    if WARP_PROXY:
+        _fi = cmd.index("-f")
+        cmd[_fi:_fi] = ["--proxy", WARP_PROXY, "--force-ipv4"]
     # PO Token provider (same as _ydl_opts): lets yt-dlp bypass YouTube's
     # bot wall when POT_PROVIDER_URL points at a running provider service.
     if POT_PROVIDER_URL:
