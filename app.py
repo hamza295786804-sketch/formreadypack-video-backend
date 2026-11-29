@@ -188,7 +188,7 @@ def _ydl_opts(extra=None):
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        "extractor_args": {"youtube": {"player_client": ["android", "web", "ios", "tv_embedded", "mweb"]}},
+        "extractor_args": {"youtube": {"player_client": ["web", "android", "ios", "tv_embedded", "mweb"]}},
         "socket_timeout": 60,
     }
     # PO Token provider: when POT_PROVIDER_URL is set, yt-dlp fetches a
@@ -479,10 +479,30 @@ def resolve():
 
     formats = []
     seen_heights = {}
+    # Best audio-only stream, for pairing with DASH video-only formats so
+    # HD downloads include sound (yt-dlp merges video+audio with ffmpeg).
+    # Prefer m4a (format 140), else the highest-bitrate audio stream.
+    audio_fmt = None
+    for fmt in info.get("formats") or []:
+        if fmt.get("vcodec") in (None, "none") and fmt.get("acodec") not in (None, "none"):
+            if audio_fmt is None or fmt.get("format_id") == "140" or (
+                (fmt.get("abr") or 0) > (audio_fmt.get("abr") or 0)
+                and audio_fmt.get("format_id") != "140"
+            ):
+                audio_fmt = fmt
+    audio_id = audio_fmt.get("format_id") if audio_fmt else None
+    audio_size = (audio_fmt.get("filesize") or audio_fmt.get("filesize_approx")) if audio_fmt else None
     for fmt in info.get("formats") or []:
         if fmt.get("vcodec") in (None, "none"):
             continue  # audio-only
         size = fmt.get("filesize") or fmt.get("filesize_approx")
+        # Video-only (DASH) streams carry no sound; pair with the best audio
+        # so the download is a complete video (yt-dlp merges them).
+        fmt_id = fmt.get("format_id")
+        if fmt.get("acodec") in (None, "none") and audio_id:
+            fmt_id = "%s+%s" % (fmt_id, audio_id)
+            if size and audio_size:
+                size = size + audio_size
         if size and size > MAX_BYTES:
             continue
         height = fmt.get("height") or 0
@@ -495,7 +515,7 @@ def resolve():
         # Prefer H.264 per height so the cutter's default quality always plays.
         browser_ok = vcodec.startswith("avc") or vcodec == "h264"
         entry = {
-            "format_id": fmt.get("format_id"),
+            "format_id": fmt_id,
             "label": label,
             "ext": ext,
             "filesize": size,
@@ -579,7 +599,7 @@ def download():
         sys.executable, "-m", "yt_dlp",
         "--no-playlist", "--quiet", "--no-warnings",
         "--remux-video", "mp4",
-        "--extractor-args", "youtube:player_client=android,web,ios,tv_embedded,mweb",
+        "--extractor-args", "youtube:player_client=web,android,ios,tv_embedded,mweb",
         "-f", format_id, "-o", tmp_path, raw_url,
     ]
     # PO Token provider (same as _ydl_opts): lets yt-dlp bypass YouTube's
