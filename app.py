@@ -71,6 +71,12 @@ POT_PROVIDER_URL = (os.environ.get("POT_PROVIDER_URL") or "").strip()
 # changes the egress IP to Cloudflare's range, which YouTube flags far
 # less than Railway/Render datacenter IPs. If unset, yt-dlp runs direct.
 WARP_PROXY = (os.environ.get("WARP_PROXY") or "").strip()
+# Cloudflare Worker fetch proxy: the backends' datacenter IPs are blocked
+# by YouTube, so Invidious googlevideo downloads are routed through the
+# video Worker's /fetch endpoint (Cloudflare IPs are allowed). The Worker
+# only proxies googlevideo.com URLs. Empty = fetch googlevideo directly.
+FETCH_PROXY_URL = (os.environ.get("FETCH_PROXY_URL") or
+                   "https://formreadypack-video.hamza295786804.workers.dev/fetch").strip()
 
 ALLOWED_HOSTS = [
     ("youtube.com", "youtube"),
@@ -335,13 +341,18 @@ def _invidious_formats(info):
 
 
 def _fetch_to_file(url, dest, limit):
-    """Download a URL to a file, enforcing a byte limit. Returns bytes written."""
-    req = urllib.request.Request(url, headers={
+    """Download a URL to a file, enforcing a byte limit. Returns bytes written.
+    googlevideo URLs go through the Cloudflare Worker fetch proxy (the
+    backends' datacenter IPs are blocked by YouTube; Cloudflare's are not)."""
+    fetch_url = url
+    if FETCH_PROXY_URL and ".googlevideo.com" in url:
+        fetch_url = FETCH_PROXY_URL + "?u=" + urllib.parse.quote(url, safe="")
+    req = urllib.request.Request(fetch_url, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                       "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
     })
     written = 0
-    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as fh:
+    with urllib.request.urlopen(req, timeout=600) as resp, open(dest, "wb") as fh:
         while True:
             chunk = resp.read(256 * 1024)
             if not chunk:
