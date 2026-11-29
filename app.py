@@ -188,7 +188,7 @@ def _ydl_opts(extra=None):
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        "extractor_args": {"youtube": {"player_client": ["web", "android", "ios", "tv_embedded", "mweb"]}},
+        "extractor_args": {"youtube": {"player_client": ["android", "web", "ios", "tv_embedded", "mweb"]}},
         "socket_timeout": 60,
     }
     # PO Token provider: when POT_PROVIDER_URL is set, yt-dlp fetches a
@@ -599,7 +599,7 @@ def download():
         sys.executable, "-m", "yt_dlp",
         "--no-playlist", "--quiet", "--no-warnings",
         "--remux-video", "mp4",
-        "--extractor-args", "youtube:player_client=web,android,ios,tv_embedded,mweb",
+        "--extractor-args", "youtube:player_client=android,web,ios,tv_embedded,mweb",
         "-f", format_id, "-o", tmp_path, raw_url,
     ]
     # PO Token provider (same as _ydl_opts): lets yt-dlp bypass YouTube's
