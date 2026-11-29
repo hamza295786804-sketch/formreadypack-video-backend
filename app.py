@@ -61,6 +61,12 @@ PORT = int(os.environ.get("PORT", "5000"))
 HOST = os.environ.get("HOST", "0.0.0.0")
 MAX_BYTES = int(os.environ.get("MAX_BYTES", str(512 * 1024 * 1024)))
 
+# PO Token provider (bgutil) base URL for YouTube: an HTTP service that
+# generates Proof-of-Origin tokens so yt-dlp can bypass YouTube's
+# "Sign in to confirm you're not a bot" wall from flagged datacenter IPs.
+# Set on Railway to the provider service URL; empty = no PO token provider.
+POT_PROVIDER_URL = (os.environ.get("POT_PROVIDER_URL") or "").strip()
+
 ALLOWED_HOSTS = [
     ("youtube.com", "youtube"),
     ("youtu.be", "youtube"),
@@ -185,6 +191,10 @@ def _ydl_opts(extra=None):
         "extractor_args": {"youtube": {"player_client": ["android", "web", "ios", "tv_embedded", "mweb"]}},
         "socket_timeout": 60,
     }
+    # PO Token provider: when POT_PROVIDER_URL is set, yt-dlp fetches a
+    # Proof-of-Origin token from it so YouTube's bot wall is bypassed.
+    if POT_PROVIDER_URL:
+        opts["extractor_args"]["youtubepot-bgutilhttp"] = {"base_url": [POT_PROVIDER_URL]}
     cookies = _cookies_path()
     if cookies:
         opts["cookiefile"] = cookies
@@ -571,6 +581,12 @@ def download():
         "--extractor-args", "youtube:player_client=android,web,ios,tv_embedded,mweb",
         "-f", format_id, "-o", tmp_path, raw_url,
     ]
+    # PO Token provider (same as _ydl_opts): lets yt-dlp bypass YouTube's
+    # bot wall when POT_PROVIDER_URL points at a running provider service.
+    if POT_PROVIDER_URL:
+        _fi = cmd.index("-f")
+        cmd[_fi:_fi] = ["--extractor-args",
+                        "youtubepot-bgutilhttp:base_url=%s" % POT_PROVIDER_URL]
     cookies = _cookies_path()
     if cookies:
         cmd[1:1] = ["--cookies", cookies]
