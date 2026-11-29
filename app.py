@@ -182,13 +182,13 @@ def _cookies_path():
     return _COOKIES_PATH
 
 
-def _ydl_opts(extra=None):
+def _ydl_opts(extra=None, player_client=None):
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        "extractor_args": {"youtube": {"player_client": ["android", "web", "ios", "tv_embedded", "mweb"]}},
+        "extractor_args": {"youtube": {"player_client": player_client or ["android", "web", "ios", "tv_embedded", "mweb"]}},
         "socket_timeout": 60,
     }
     # PO Token provider: when POT_PROVIDER_URL is set, yt-dlp fetches a
@@ -463,17 +463,23 @@ def resolve():
                         "formats": formats,
                     })
 
-    try:
-        with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
-            info = _extract_info(ydl, raw_url)
-    except yt_dlp.utils.DownloadError as exc:
-        msg = str(exc).splitlines()[0][:300]
+    # YouTube: try the iOS player client first — it returns the full DASH
+    # format list (720p/1080p/4K) and is less bot-walled than the web
+    # client. If it is blocked, fall back to the Android client (360p
+    # muxed, known working) instead of failing outright.
+    info = None
+    last_err = None
+    for clients in (["ios"], ["android"]):
+        try:
+            with yt_dlp.YoutubeDL(_ydl_opts(player_client=clients)) as ydl:
+                info = _extract_info(ydl, raw_url)
+            break
+        except Exception as exc:
+            last_err = exc
+            continue
+    if info is None:
+        msg = str(last_err).splitlines()[0][:300] if last_err else "no video found"
         return jsonify({"ok": False, "error": "could not resolve video: %s" % msg}), 422
-    except Exception as exc:
-        return jsonify({"ok": False, "error": "could not resolve video: %s" % str(exc)[:200]}), 422
-
-    if not info:
-        return jsonify({"ok": False, "error": "no video found at that URL"}), 422
 
     _log("resolve", platform, info.get("id", ""))
 
@@ -599,7 +605,7 @@ def download():
         sys.executable, "-m", "yt_dlp",
         "--no-playlist", "--quiet", "--no-warnings",
         "--remux-video", "mp4",
-        "--extractor-args", "youtube:player_client=android,web,ios,tv_embedded,mweb",
+        "--extractor-args", "youtube:player_client=ios,android,web,tv_embedded,mweb",
         "-f", format_id, "-o", tmp_path, raw_url,
     ]
     # PO Token provider (same as _ydl_opts): lets yt-dlp bypass YouTube's
