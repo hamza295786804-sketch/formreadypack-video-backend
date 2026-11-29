@@ -465,12 +465,13 @@ def resolve():
 
     # YouTube: try the iOS player client first — it returns the full DASH
     # format list (720p/1080p/4K) and is less bot-walled than the web
-    # client. Then the TV client (also returns DASH). If both are blocked,
-    # fall back to the Android client (360p muxed, known working) instead
-    # of failing outright.
+    # client. If it is blocked, fall back to the Android client (360p
+    # muxed, known working) instead of failing outright.
+    # NOTE: the TV client was tried and made YouTube fail entirely
+    # (bot-wall on all clients), so it is NOT in the chain.
     info = None
     last_err = None
-    for clients in (["ios"], ["tv"], ["android"]):
+    for clients in (["ios"], ["android"]):
         try:
             with yt_dlp.YoutubeDL(_ydl_opts(player_client=clients)) as ydl:
                 info = _extract_info(ydl, raw_url)
@@ -606,7 +607,7 @@ def download():
         sys.executable, "-m", "yt_dlp",
         "--no-playlist", "--quiet", "--no-warnings",
         "--remux-video", "mp4",
-        "--extractor-args", "youtube:player_client=ios,tv,android,web,tv_embedded,mweb",
+        "--extractor-args", "youtube:player_client=ios,android,web,tv_embedded,mweb",
         "-f", format_id, "-o", tmp_path, raw_url,
     ]
     # PO Token provider (same as _ydl_opts): lets yt-dlp bypass YouTube's
